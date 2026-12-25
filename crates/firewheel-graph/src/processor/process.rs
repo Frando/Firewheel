@@ -710,20 +710,21 @@ fn validate_output(
 
         if non_finite_value != 0.0 {
             let _ = logger.try_error_with(|s| {
+                // Write into the preallocated slot: replacing it with a new
+                // `String` would allocate and free on the audio thread.
                 #[cfg(feature = "std")]
                 {
-                    *s = format!(
+                    use core::fmt::Write;
+
+                    let _ = write!(
+                        s,
                         "Non-finite number detected on audio output: {}",
                         non_finite_value
                     );
                 }
 
                 #[cfg(not(feature = "std"))]
-                {
-                    *s = bevy_platform::prelude::String::from(
-                        "Non-finite number detected on audio output",
-                    );
-                }
+                s.push_str("Non-finite number detected on audio output");
             });
         }
     }
@@ -753,5 +754,73 @@ fn validate_output(
                 *s = s.clamp(-1.0, 1.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::cell::Cell;
+    use std::alloc::System;
+
+    use firewheel_core::log::{RealtimeLoggerConfig, realtime_logger};
+
+    use super::*;
+
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct CountingAlloc;
+
+    fn count() {
+        if COUNTING.get() {
+            ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        }
+    }
+
+    // SAFETY: every call is forwarded unchanged to the system allocator.
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count();
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            count();
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            count();
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAlloc = CountingAlloc;
+
+    #[test]
+    fn validating_a_non_finite_output_does_not_allocate() {
+        let (mut logger, mut main_thread) = realtime_logger(RealtimeLoggerConfig::default());
+        let flags = FirewheelBitFlags::VALIDATE_OUTPUT_IS_FINITE;
+        let shared_flags = Arc::new(SharedFlags::default());
+        let mut left = [0.5, f32::NAN, 0.25];
+        let mut right = [f32::INFINITY, 0.0, 0.0];
+        let mut output: [&mut [f32]; 2] = [&mut left, &mut right];
+
+        COUNTING.set(true);
+        validate_output(&mut output, &flags, &shared_flags, &mut logger);
+        COUNTING.set(false);
+
+        assert_eq!(ALLOCATIONS.get(), 0);
+        assert_eq!(left, [0.5, 0.0, 0.25]);
+        assert_eq!(right, [0.0; 3]);
+
+        let mut messages = Vec::new();
+        main_thread.flush(|m| messages.push(m.to_string()), |_| {});
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].starts_with("Non-finite number detected"));
     }
 }
