@@ -1083,7 +1083,7 @@ struct OutputCallback {
     processor: FirewheelProcessor,
     sample_rate: u32,
     sample_rate_recip: f64,
-    predicted_delta_time: Duration,
+    expected_delta_time: Duration,
     prev_instant: Option<Instant>,
     stream_start_instant: Instant,
     input_stream_cons: Option<fixed_resample::ResamplingCons<f32>>,
@@ -1118,7 +1118,7 @@ impl OutputCallback {
             processor,
             sample_rate,
             sample_rate_recip: f64::from(sample_rate).recip(),
-            predicted_delta_time: Duration::default(),
+            expected_delta_time: Duration::default(),
             prev_instant: None,
             stream_start_instant,
             input_stream_cons,
@@ -1129,34 +1129,40 @@ impl OutputCallback {
         }
     }
 
-    fn callback(&mut self, output: &mut [f32], info: &cpal::OutputCallbackInfo) {
-        let process_timestamp = bevy_platform::time::Instant::now();
-
-        let frames = output.len() / self.num_out_channels;
-
+    /// Returns whether an output underflow occurred before this callback, and the
+    /// number of frames lost to it.
+    fn detect_underflow(&mut self, process_timestamp: Instant, frames: usize) -> (bool, u32) {
         let (underflow, dropped_frames) = if let Some(prev_instant) = self.prev_instant {
             let delta_time = process_timestamp - prev_instant;
 
-            let underflow = delta_time > self.predicted_delta_time;
+            // Add a little bit of wiggle room to account for tiny clock
+            // inaccuracies and rounding errors.
+            let underflow = delta_time > self.expected_delta_time.mul_f64(1.5);
 
             let dropped_frames = if underflow {
-                (delta_time.as_secs_f64() * self.sample_rate as f64).round() as u32
+                let lost_time = delta_time.saturating_sub(self.expected_delta_time);
+                (lost_time.as_secs_f64() * self.sample_rate as f64).round() as u32
             } else {
                 0
             };
 
             (underflow, dropped_frames)
         } else {
-            self.prev_instant = Some(process_timestamp);
             (false, 0)
         };
 
-        // Calculate the next predicted stream time to detect underflows.
-        //
-        // Add a little bit of wiggle room to account for tiny clock
-        // inaccuracies and rounding errors.
-        self.predicted_delta_time =
-            Duration::from_secs_f64(frames as f64 * self.sample_rate_recip * 1.5);
+        self.prev_instant = Some(process_timestamp);
+        self.expected_delta_time = Duration::from_secs_f64(frames as f64 * self.sample_rate_recip);
+
+        (underflow, dropped_frames)
+    }
+
+    fn callback(&mut self, output: &mut [f32], info: &cpal::OutputCallbackInfo) {
+        let process_timestamp = bevy_platform::time::Instant::now();
+
+        let frames = output.len() / self.num_out_channels;
+
+        let (underflow, dropped_frames) = self.detect_underflow(process_timestamp, frames);
 
         let duration_since_stream_start =
             process_timestamp.duration_since(self.stream_start_instant);
@@ -1424,4 +1430,75 @@ fn scratch_vec(len: usize) -> Vec<f32> {
     v.reserve_exact(len);
     v.resize(len, 0.0f32);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_RATE: u32 = 48_000;
+    const FRAMES: usize = 1024;
+
+    fn setup_callback() -> (FirewheelContext, OutputCallback) {
+        let mut cx = FirewheelContext::new(Default::default());
+        let processor = cx
+            .activate(ActivateInfo {
+                sample_rate: NonZeroU32::new(SAMPLE_RATE).unwrap(),
+                max_block_frames: NonZeroU32::new(FRAMES as u32).unwrap(),
+                num_stream_in_channels: 0,
+                num_stream_out_channels: 2,
+                input_to_output_latency_seconds: 0.0,
+            })
+            .unwrap();
+        let callback = OutputCallback::new(
+            2,
+            FRAMES,
+            SAMPLE_RATE,
+            processor,
+            None,
+            mpsc::channel().0,
+            None,
+            Arc::new(AtomicBool::new(true)),
+        );
+
+        (cx, callback)
+    }
+
+    fn period(frames: usize) -> Duration {
+        Duration::from_secs_f64(frames as f64 / f64::from(SAMPLE_RATE))
+    }
+
+    #[test]
+    fn steady_callbacks_report_no_underflow() {
+        let (_cx, mut callback) = setup_callback();
+        let start = Instant::now();
+
+        for i in 0..1000 {
+            let now = start + period(FRAMES) * i;
+            assert_eq!(callback.detect_underflow(now, FRAMES), (false, 0));
+        }
+    }
+
+    #[test]
+    fn one_late_callback_reports_one_underflow() {
+        let (_cx, mut callback) = setup_callback();
+        let start = Instant::now();
+
+        let mut now = start;
+        for _ in 0..10 {
+            assert_eq!(callback.detect_underflow(now, FRAMES), (false, 0));
+            now += period(FRAMES);
+        }
+
+        now += period(2 * FRAMES);
+        assert_eq!(
+            callback.detect_underflow(now, FRAMES),
+            (true, 2 * FRAMES as u32)
+        );
+
+        for _ in 0..10 {
+            now += period(FRAMES);
+            assert_eq!(callback.detect_underflow(now, FRAMES), (false, 0));
+        }
+    }
 }
