@@ -580,16 +580,7 @@ impl CpalStream {
                         out_device.build_output_stream(
                             out_stream_config,
                             move |output: &mut [$primitive_type], info: &cpal::OutputCallbackInfo| {
-                                for out_chunk in output.chunks_mut(scratch_capacity) {
-                                    let buf = &mut scratch[..out_chunk.len()];
-
-                                    callback.callback(buf, info);
-
-                                    for (o, &f) in out_chunk.iter_mut().zip(buf.iter()) {
-                                        // TODO: Add dithering option for better quality?
-                                        *o = <$primitive_type as cpal::FromSample<f32>>::from_sample_(f);
-                                    }
-                                }
+                                callback.callback_converted(output, &mut scratch, info);
                             },
                             err_callback(
                                 false,
@@ -1159,12 +1150,12 @@ impl OutputCallback {
         (underflow, dropped_frames)
     }
 
-    fn callback(&mut self, output: &mut [f32], info: &cpal::OutputCallbackInfo) {
+    /// Starts a device callback of `frames` frames, measuring underflow once
+    /// for the whole callback however many blocks it is processed in.
+    fn begin_callback(&mut self, frames: usize, info: &cpal::OutputCallbackInfo) -> CallbackState {
         let process_timestamp = bevy_platform::time::Instant::now();
 
-        let frames = output.len() / self.num_out_channels;
-
-        let (underflow, mut dropped_frames) = self.detect_underflow(process_timestamp, frames);
+        let (underflow, dropped_frames) = self.detect_underflow(process_timestamp, frames);
 
         let duration_since_stream_start =
             process_timestamp.duration_since(self.stream_start_instant);
@@ -1228,74 +1219,121 @@ impl OutputCallback {
         }
 
         let timestamp = info.timestamp();
-        let process_to_playback_delay = timestamp.playback.duration_since(timestamp.callback);
+
+        CallbackState {
+            process_timestamp,
+            duration_since_stream_start,
+            process_to_playback_delay: timestamp.playback.duration_since(timestamp.callback),
+            output_stream_status,
+            dropped_frames,
+            frames_processed: 0,
+        }
+    }
+
+    /// Processes a block of at most `max_block_frames` frames of a callback.
+    fn process_block(&mut self, state: &mut CallbackState, out_block: &mut [f32]) {
+        let frames = out_block.len() / self.num_out_channels;
+        let block_offset =
+            Duration::from_secs_f64(state.frames_processed as f64 * self.sample_rate_recip);
+
+        let (num_in_channels, input_stream_status) = if let Some(cons) = &mut self.input_stream_cons
+        {
+            let num_in_channels = cons.num_channels();
+            let num_input_samples = frames * num_in_channels;
+
+            if self
+                .input_stream_running
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Relaxed)
+            {
+                let status =
+                    cons.read_interleaved(&mut self.input_buffer[..num_input_samples], false);
+
+                let status = match status {
+                    ReadStatus::UnderflowOccurred { num_frames_read: _ } => {
+                        StreamStatus::OUTPUT_UNDERFLOW
+                    }
+                    ReadStatus::OverflowCorrected {
+                        num_frames_discarded: _,
+                    } => StreamStatus::INPUT_OVERFLOW,
+                    _ => StreamStatus::empty(),
+                };
+
+                (num_in_channels, status)
+            } else {
+                self.input_buffer[..num_input_samples].fill(0.0);
+
+                (num_in_channels, StreamStatus::CLOSED)
+            }
+        } else {
+            (0, StreamStatus::empty())
+        };
+
+        self.processor.process(
+            &InterleavedSlice::new(
+                &self.input_buffer[..frames * num_in_channels],
+                num_in_channels,
+                frames,
+            )
+            .unwrap(),
+            &mut InterleavedSlice::new_mut(out_block, self.num_out_channels, frames).unwrap(),
+            BackendProcessInfo {
+                frames,
+                process_timestamp: Some(state.process_timestamp + block_offset),
+                duration_since_stream_start: state.duration_since_stream_start + block_offset,
+                input_stream_status,
+                output_stream_status: state.output_stream_status,
+                dropped_frames: state.dropped_frames,
+                process_to_playback_delay: Some(state.process_to_playback_delay),
+            },
+        );
+
+        state.frames_processed += frames;
+        state.output_stream_status = StreamStatus::empty();
+        state.dropped_frames = 0;
+    }
+
+    fn callback(&mut self, output: &mut [f32], info: &cpal::OutputCallbackInfo) {
+        let mut state = self.begin_callback(output.len() / self.num_out_channels, info);
 
         // The device may deliver more frames than `max_block_frames`, which is
         // the size of the input buffer, so process in blocks of at most that.
-        let mut frames_processed = 0;
         for out_block in output.chunks_mut(self.max_block_frames * self.num_out_channels) {
-            let frames = out_block.len() / self.num_out_channels;
-            let block_offset =
-                Duration::from_secs_f64(frames_processed as f64 * self.sample_rate_recip);
-
-            let (num_in_channels, input_stream_status) =
-                if let Some(cons) = &mut self.input_stream_cons {
-                    let num_in_channels = cons.num_channels();
-                    let num_input_samples = frames * num_in_channels;
-
-                    if self
-                        .input_stream_running
-                        .as_ref()
-                        .unwrap()
-                        .load(Ordering::Relaxed)
-                    {
-                        let status = cons
-                            .read_interleaved(&mut self.input_buffer[..num_input_samples], false);
-
-                        let status = match status {
-                            ReadStatus::UnderflowOccurred { num_frames_read: _ } => {
-                                StreamStatus::OUTPUT_UNDERFLOW
-                            }
-                            ReadStatus::OverflowCorrected {
-                                num_frames_discarded: _,
-                            } => StreamStatus::INPUT_OVERFLOW,
-                            _ => StreamStatus::empty(),
-                        };
-
-                        (num_in_channels, status)
-                    } else {
-                        self.input_buffer[..num_input_samples].fill(0.0);
-
-                        (num_in_channels, StreamStatus::CLOSED)
-                    }
-                } else {
-                    (0, StreamStatus::empty())
-                };
-
-            self.processor.process(
-                &InterleavedSlice::new(
-                    &self.input_buffer[..frames * num_in_channels],
-                    num_in_channels,
-                    frames,
-                )
-                .unwrap(),
-                &mut InterleavedSlice::new_mut(out_block, self.num_out_channels, frames).unwrap(),
-                BackendProcessInfo {
-                    frames,
-                    process_timestamp: Some(process_timestamp + block_offset),
-                    duration_since_stream_start: duration_since_stream_start + block_offset,
-                    input_stream_status,
-                    output_stream_status,
-                    dropped_frames,
-                    process_to_playback_delay: Some(process_to_playback_delay),
-                },
-            );
-
-            frames_processed += frames;
-            output_stream_status = StreamStatus::empty();
-            dropped_frames = 0;
+            self.process_block(&mut state, out_block);
         }
     }
+
+    /// Like `callback`, for a device buffer of another sample type, rendered
+    /// through `scratch`, which holds one block.
+    fn callback_converted<T: cpal::FromSample<f32>>(
+        &mut self,
+        output: &mut [T],
+        scratch: &mut [f32],
+        info: &cpal::OutputCallbackInfo,
+    ) {
+        let mut state = self.begin_callback(output.len() / self.num_out_channels, info);
+
+        for out_chunk in output.chunks_mut(scratch.len()) {
+            let buf = &mut scratch[..out_chunk.len()];
+
+            self.process_block(&mut state, buf);
+
+            for (o, &f) in out_chunk.iter_mut().zip(buf.iter()) {
+                // TODO: Add dithering option for better quality?
+                *o = T::from_sample_(f);
+            }
+        }
+    }
+}
+
+struct CallbackState {
+    process_timestamp: Instant,
+    duration_since_stream_start: Duration,
+    process_to_playback_delay: Duration,
+    output_stream_status: StreamStatus,
+    dropped_frames: u32,
+    frames_processed: usize,
 }
 
 impl Drop for OutputCallback {
@@ -1593,5 +1631,28 @@ mod tests {
             now += period(FRAMES);
             assert_eq!(callback.detect_underflow(now, FRAMES), (false, 0));
         }
+    }
+
+    #[test]
+    fn converted_callback_measures_underflow_once_per_device_callback() {
+        let (_cx, mut callback, mut prod) = setup_passthrough();
+        let frames = 2 * MAX_BLOCK_FRAMES;
+        let input = vec![0.5; frames * NUM_CHANNELS];
+        assert_eq!(prod.push_interleaved(&input), PushStatus::Ok);
+
+        let mut output = vec![0i16; frames * NUM_CHANNELS];
+        let mut scratch = vec![0.0; MAX_BLOCK_FRAMES * NUM_CHANNELS];
+        let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
+            callback: cpal::StreamInstant::ZERO,
+            playback: cpal::StreamInstant::ZERO,
+        });
+        callback.callback_converted(&mut output, &mut scratch, &info);
+
+        assert_eq!(callback.expected_delta_time, period(frames));
+        assert!(
+            output
+                .iter()
+                .all(|&o| o == <i16 as cpal::FromSample<f32>>::from_sample_(0.5))
+        );
     }
 }
