@@ -1080,6 +1080,7 @@ impl Drop for InputCallback {
 
 struct OutputCallback {
     num_out_channels: usize,
+    max_block_frames: usize,
     processor: FirewheelProcessor,
     sample_rate: u32,
     sample_rate_recip: f64,
@@ -1115,6 +1116,7 @@ impl OutputCallback {
 
         Self {
             num_out_channels,
+            max_block_frames,
             processor,
             sample_rate,
             sample_rate_recip: f64::from(sample_rate).recip(),
@@ -1162,7 +1164,7 @@ impl OutputCallback {
 
         let frames = output.len() / self.num_out_channels;
 
-        let (underflow, dropped_frames) = self.detect_underflow(process_timestamp, frames);
+        let (underflow, mut dropped_frames) = self.detect_underflow(process_timestamp, frames);
 
         let duration_since_stream_start =
             process_timestamp.duration_since(self.stream_start_instant);
@@ -1220,40 +1222,6 @@ impl OutputCallback {
         //     (ClockSeconds(0.0), false)
         // };
 
-        let (num_in_channels, input_stream_status) = if let Some(cons) = &mut self.input_stream_cons
-        {
-            let num_in_channels = cons.num_channels();
-            let num_input_samples = frames * num_in_channels;
-
-            if self
-                .input_stream_running
-                .as_ref()
-                .unwrap()
-                .load(Ordering::Relaxed)
-            {
-                let status =
-                    cons.read_interleaved(&mut self.input_buffer[..num_input_samples], false);
-
-                let status = match status {
-                    ReadStatus::UnderflowOccurred { num_frames_read: _ } => {
-                        StreamStatus::OUTPUT_UNDERFLOW
-                    }
-                    ReadStatus::OverflowCorrected {
-                        num_frames_discarded: _,
-                    } => StreamStatus::INPUT_OVERFLOW,
-                    _ => StreamStatus::empty(),
-                };
-
-                (num_in_channels, status)
-            } else {
-                self.input_buffer[..num_input_samples].fill(0.0);
-
-                (num_in_channels, StreamStatus::CLOSED)
-            }
-        } else {
-            (0, StreamStatus::empty())
-        };
-
         let mut output_stream_status = StreamStatus::empty();
         if underflow {
             output_stream_status.insert(StreamStatus::OUTPUT_UNDERFLOW);
@@ -1262,24 +1230,71 @@ impl OutputCallback {
         let timestamp = info.timestamp();
         let process_to_playback_delay = timestamp.playback.duration_since(timestamp.callback);
 
-        self.processor.process(
-            &InterleavedSlice::new(
-                &self.input_buffer[..frames * num_in_channels],
-                num_in_channels,
-                frames,
-            )
-            .unwrap(),
-            &mut InterleavedSlice::new_mut(output, self.num_out_channels, frames).unwrap(),
-            BackendProcessInfo {
-                frames,
-                process_timestamp: Some(process_timestamp),
-                duration_since_stream_start,
-                input_stream_status,
-                output_stream_status,
-                dropped_frames,
-                process_to_playback_delay: Some(process_to_playback_delay),
-            },
-        );
+        // The device may deliver more frames than `max_block_frames`, which is
+        // the size of the input buffer, so process in blocks of at most that.
+        let mut frames_processed = 0;
+        for out_block in output.chunks_mut(self.max_block_frames * self.num_out_channels) {
+            let frames = out_block.len() / self.num_out_channels;
+            let block_offset =
+                Duration::from_secs_f64(frames_processed as f64 * self.sample_rate_recip);
+
+            let (num_in_channels, input_stream_status) =
+                if let Some(cons) = &mut self.input_stream_cons {
+                    let num_in_channels = cons.num_channels();
+                    let num_input_samples = frames * num_in_channels;
+
+                    if self
+                        .input_stream_running
+                        .as_ref()
+                        .unwrap()
+                        .load(Ordering::Relaxed)
+                    {
+                        let status = cons
+                            .read_interleaved(&mut self.input_buffer[..num_input_samples], false);
+
+                        let status = match status {
+                            ReadStatus::UnderflowOccurred { num_frames_read: _ } => {
+                                StreamStatus::OUTPUT_UNDERFLOW
+                            }
+                            ReadStatus::OverflowCorrected {
+                                num_frames_discarded: _,
+                            } => StreamStatus::INPUT_OVERFLOW,
+                            _ => StreamStatus::empty(),
+                        };
+
+                        (num_in_channels, status)
+                    } else {
+                        self.input_buffer[..num_input_samples].fill(0.0);
+
+                        (num_in_channels, StreamStatus::CLOSED)
+                    }
+                } else {
+                    (0, StreamStatus::empty())
+                };
+
+            self.processor.process(
+                &InterleavedSlice::new(
+                    &self.input_buffer[..frames * num_in_channels],
+                    num_in_channels,
+                    frames,
+                )
+                .unwrap(),
+                &mut InterleavedSlice::new_mut(out_block, self.num_out_channels, frames).unwrap(),
+                BackendProcessInfo {
+                    frames,
+                    process_timestamp: Some(process_timestamp + block_offset),
+                    duration_since_stream_start: duration_since_stream_start + block_offset,
+                    input_stream_status,
+                    output_stream_status,
+                    dropped_frames,
+                    process_to_playback_delay: Some(process_to_playback_delay),
+                },
+            );
+
+            frames_processed += frames;
+            output_stream_status = StreamStatus::empty();
+            dropped_frames = 0;
+        }
     }
 }
 
@@ -1434,10 +1449,88 @@ fn scratch_vec(len: usize) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    use firewheel_core::channel_config::ChannelCount;
+    use firewheel_graph::FirewheelConfig;
+    use fixed_resample::PushStatus;
+
     use super::*;
 
     const SAMPLE_RATE: u32 = 48_000;
     const FRAMES: usize = 1024;
+    const MAX_BLOCK_FRAMES: usize = 1024;
+    const NUM_CHANNELS: usize = 2;
+
+    fn setup_passthrough() -> (FirewheelContext, OutputCallback, ResamplingProd<f32>) {
+        let mut cx = FirewheelContext::new(FirewheelConfig {
+            num_graph_inputs: ChannelCount::STEREO,
+            ..Default::default()
+        });
+        cx.connect(
+            cx.graph_in_node_id(),
+            cx.graph_out_node_id(),
+            &[(0, 0), (1, 1)],
+            false,
+        )
+        .unwrap();
+
+        let processor = cx
+            .activate(ActivateInfo {
+                sample_rate: NonZeroU32::new(SAMPLE_RATE).unwrap(),
+                max_block_frames: NonZeroU32::new(MAX_BLOCK_FRAMES as u32).unwrap(),
+                num_stream_in_channels: NUM_CHANNELS as u32,
+                num_stream_out_channels: NUM_CHANNELS as u32,
+                input_to_output_latency_seconds: 0.0,
+            })
+            .unwrap();
+        cx.update().unwrap();
+
+        let (prod, mut cons) = fixed_resample::resampling_channel::<f32>(
+            NUM_CHANNELS,
+            SAMPLE_RATE,
+            SAMPLE_RATE,
+            true,
+            ResamplingChannelConfig {
+                overflow_autocorrect_percent_threshold: None,
+                underflow_autocorrect_percent_threshold: None,
+                ..Default::default()
+            },
+        );
+        cons.set_output_stream_ready(true);
+        let latency_frames = cons.latency_frames();
+        assert_eq!(cons.discard_frames(latency_frames), latency_frames);
+
+        let callback = OutputCallback::new(
+            NUM_CHANNELS,
+            MAX_BLOCK_FRAMES,
+            SAMPLE_RATE,
+            processor,
+            Some(cons),
+            mpsc::channel().0,
+            Some(Arc::new(AtomicBool::new(true))),
+            Arc::new(AtomicBool::new(true)),
+        );
+
+        (cx, callback, prod)
+    }
+
+    #[test]
+    fn callback_longer_than_max_block_frames_processes_input() {
+        let (_cx, mut callback, mut prod) = setup_passthrough();
+        let frames = 2 * MAX_BLOCK_FRAMES;
+        let input: Vec<f32> = (0..frames * NUM_CHANNELS)
+            .map(|i| 0.1 + (i % 100) as f32 / 200.0)
+            .collect();
+        assert_eq!(prod.push_interleaved(&input), PushStatus::Ok);
+
+        let mut output = vec![0.0; frames * NUM_CHANNELS];
+        let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
+            callback: cpal::StreamInstant::ZERO,
+            playback: cpal::StreamInstant::ZERO,
+        });
+        callback.callback(&mut output, &info);
+
+        assert_eq!(output, input);
+    }
 
     fn setup_callback() -> (FirewheelContext, OutputCallback) {
         let mut cx = FirewheelContext::new(Default::default());
