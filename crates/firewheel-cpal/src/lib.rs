@@ -1341,7 +1341,7 @@ impl Drop for OutputCallback {
         self.output_stream_running.store(false, Ordering::Relaxed);
         let _ = self
             .err_to_cx_tx
-            .send(IoStreamError::Input(cpal::Error::new(
+            .send(IoStreamError::Output(cpal::Error::new(
                 cpal::ErrorKind::StreamInvalidated,
             )));
     }
@@ -1654,5 +1654,17 @@ mod tests {
                 .iter()
                 .all(|&o| o == <i16 as cpal::FromSample<f32>>::from_sample_(0.5))
         );
+    }
+
+    #[test]
+    fn dropping_the_output_callback_reports_an_output_error() {
+        let (_cx, callback) = setup_callback();
+        let (tx, rx) = mpsc::channel();
+        let mut callback = callback;
+        callback.err_to_cx_tx = tx;
+
+        drop(callback);
+
+        assert!(matches!(rx.try_recv(), Ok(IoStreamError::Output(_))));
     }
 }
