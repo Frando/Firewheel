@@ -1282,7 +1282,7 @@ impl Drop for OutputCallback {
         self.output_stream_running.store(false, Ordering::Relaxed);
         let _ = self
             .err_to_cx_tx
-            .send(IoStreamError::Input(cpal::Error::new(
+            .send(IoStreamError::Output(cpal::Error::new(
                 cpal::ErrorKind::StreamInvalidated,
             )));
     }
@@ -1424,4 +1424,30 @@ fn scratch_vec(len: usize) -> Vec<f32> {
     v.reserve_exact(len);
     v.resize(len, 0.0f32);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_the_output_callback_reports_an_output_error() {
+        let mut cx = FirewheelContext::new(Default::default());
+        let processor = cx
+            .activate(ActivateInfo {
+                sample_rate: NonZeroU32::new(48_000).unwrap(),
+                max_block_frames: NonZeroU32::new(1024).unwrap(),
+                num_stream_in_channels: 0,
+                num_stream_out_channels: 2,
+                input_to_output_latency_seconds: 0.0,
+            })
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let running = Arc::new(AtomicBool::new(true));
+        let callback = OutputCallback::new(2, 1024, 48_000, processor, None, tx, None, running);
+
+        drop(callback);
+
+        assert!(matches!(rx.try_recv(), Ok(IoStreamError::Output(_))));
+    }
 }
