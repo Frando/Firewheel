@@ -1,0 +1,12 @@
+[package]
+name = "cpal_check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
+firewheel-core = { path = "../../crates/firewheel-core" }
+firewheel-cpal = { path = "../../crates/firewheel-cpal" }
+firewheel-graph = { path = "../../crates/firewheel-graph" }
+fixed-resample = { version = "0.13", default-features = false, features = ["channel"] }

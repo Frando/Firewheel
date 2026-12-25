@@ -169,6 +169,7 @@ members = [
     "crates/firewheel-symphonium",
     "examples/beep_test",
     "examples/cpal_input",
+    "examples/cpal_check",
     "examples/custom_nodes",
     "examples/play_sample",
     "examples/rtaudio_beep_test",

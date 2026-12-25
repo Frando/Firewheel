@@ -9,3 +9,5 @@ Upstream `main` (964455d) plus these draft pull requests on this fork:
 - #5 fix-converted-output-chunks: underflow measured once per device callback (non-f32 output)
 
 Rebase: reset to the new upstream main and merge each branch again.
+
+Also on this branch only: examples/cpal_check, a device harness (`cargo run -p cpal_check -- run pulse 1024 input 0 10`).
